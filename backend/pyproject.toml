@@ -1,0 +1,14 @@
+[project]
+name = "cohere-live-caption-backend"
+version = "0.1.0"
+description = "Local MLX real-time ASR server using Cohere Transcribe 2"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "huggingface-hub>=2.6.0",
+    "mlx>=0.25.0",
+    "mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git",
+    "mlx-lm==0.32.2",
+    "numpy>=1.26.0",
+    "soundfile>=0.12.1",
+    "websockets>=14.0",
+]
