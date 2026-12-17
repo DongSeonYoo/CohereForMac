@@ -19,11 +19,7 @@ SAMPLE_RATE = 16_000
 MODEL_PRESETS: dict[str, dict[str, str]] = {
     "nano": {
         "id": "mlx-community/cohere-transcribe-2.0-nano-8bit",
-        "label": "Transcribe 2 Nano (450M · Fast)",
-    },
-    "full": {
-        "id": "mlx-community/cohere-transcribe-2.0-8bit",
-        "label": "Transcribe 2.0 (2B · Accurate)",
+        "label": "Transcribe 2 Nano (450M)",
     },
 }
 
@@ -59,6 +55,30 @@ class CaptionUpdate:
     audio_sec: float = 0.0
     changed: bool = False
 
+
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF  # Hiragana & Katakana
+        or 0x3400 <= code <= 0x4DBF  # CJK Extension A
+        or 0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+        or 0xF900 <= code <= 0xFAFF  # CJK Compatibility Ideographs
+    )
+
+
+def _stable_prefix(previous: str, text: str) -> str:
+    prefix = commonprefix([previous, text])
+    if not prefix or len(prefix) == len(previous) or len(prefix) == len(text):
+        return prefix
+    last_ch = prefix[-1]
+    next_ch = text[len(prefix)]
+    if last_ch.isalnum() and next_ch.isalnum() and not _is_cjk_char(last_ch) and not _is_cjk_char(next_ch):
+        idx = len(prefix)
+        while idx > 0 and prefix[idx - 1].isalnum():
+            idx -= 1
+        return prefix[:idx]
+    return prefix
 
 
 def _timed_cuts(text: str, words: list[dict[str, Any]]) -> list[tuple[int, float]]:
@@ -99,7 +119,10 @@ class CohereStreamingTranscriber:
 
         # VAD & rolling window parameters
         self.frame_samples = 320  # 20ms @ 16kHz
-        self.speech_rms_threshold = 0.0085
+        self.min_speech_rms_threshold = 0.004
+        self.max_speech_rms_threshold = 0.025
+        self.noise_floor_multiplier = 2.8
+        self._noise_floor: float = 0.003
         self.silence_flush_sec = 0.72
         self.min_speech_sec = 0.35
         self.min_infer_audio_sec = 0.50
@@ -190,6 +213,11 @@ class CohereStreamingTranscriber:
         self._last_interim_text = ""
 
     @property
+    def speech_rms_threshold(self) -> float:
+        dynamic = self._noise_floor * self.noise_floor_multiplier
+        return max(self.min_speech_rms_threshold, min(self.max_speech_rms_threshold, dynamic))
+
+    @property
     def last_rms(self) -> float:
         return self._last_rms
 
@@ -252,24 +280,22 @@ class CohereStreamingTranscriber:
             return cuts[-1]
         return None
 
-    def push_audio(self, pcm_f32: np.ndarray) -> CaptionUpdate:
-        """Feed 16 kHz mono float32 audio and return any caption update."""
-        if pcm_f32.size == 0:
-            return CaptionUpdate()
-
-        audio = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
-        rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
-        self._last_rms = rms
-
-        # Process in 20ms sub-frames for accurate VAD timing
-        should_flush = False
+    def _ingest_frames(self, audio: np.ndarray) -> tuple[bool, int]:
+        """Process 20ms sub-frames; returns (should_flush, next_pos)."""
         n = len(audio)
         pos = 0
         while pos < n:
-            frame = audio[pos : min(pos + self.frame_samples, n)]
-            pos += self.frame_samples
+            end_pos = min(pos + self.frame_samples, n)
+            frame = audio[pos:end_pos]
+            pos = end_pos
             frame_rms = float(np.sqrt(np.mean(frame * frame)))
-            is_speech_frame = frame_rms >= self.speech_rms_threshold
+            threshold = self.speech_rms_threshold
+            is_speech_frame = frame_rms >= threshold
+
+            if not is_speech_frame:
+                self._noise_floor = min(0.015, max(0.0005, 0.96 * self._noise_floor + 0.04 * frame_rms))
+            elif frame_rms < self._noise_floor:
+                self._noise_floor = max(0.0005, 0.98 * self._noise_floor + 0.02 * frame_rms)
 
             if not self._in_speech:
                 self._preroll.append(frame)
@@ -292,27 +318,55 @@ class CohereStreamingTranscriber:
                 else:
                     self._silence_samples += len(frame)
                     if self._silence_samples >= int(self.silence_flush_sec * SAMPLE_RATE):
-                        should_flush = True
-                        break
+                        return True, pos
+        return False, n
 
+    def ingest_audio(self, pcm_f32: np.ndarray) -> tuple[bool, np.ndarray]:
+        """Feed 16 kHz mono float32 audio into VAD/buffer without running model inference.
+
+        Returns (should_flush, trailing_audio_after_flush).
+        """
+        if pcm_f32.size == 0:
+            return False, np.zeros(0, dtype=np.float32)
+
+        audio = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
+        rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
+        self._last_rms = rms
+
+        should_flush, pos = self._ingest_frames(audio)
         if should_flush:
-            return self.flush()
+            remainder = audio[pos:].copy() if pos < len(audio) else np.zeros(0, dtype=np.float32)
+            return True, remainder
+        return False, np.zeros(0, dtype=np.float32)
 
+    def should_transcribe(self) -> bool:
         if not self._in_speech:
-            return CaptionUpdate()
-
+            return False
         audio_sec = self._active_samples / SAMPLE_RATE
         speech_sec = self._speech_samples / SAMPLE_RATE
         step_sec = self._samples_since_infer / SAMPLE_RATE
+        return (
+            speech_sec >= self.min_speech_sec
+            and audio_sec >= self.min_infer_audio_sec
+            and step_sec >= self.infer_step_sec
+        )
 
-        if speech_sec < self.min_speech_sec or audio_sec < self.min_infer_audio_sec:
+    def transcribe_if_ready(self) -> CaptionUpdate:
+        if not self.should_transcribe():
             return CaptionUpdate()
-
-        if step_sec < self.infer_step_sec:
-            return CaptionUpdate()
-
         self._samples_since_infer = 0
         return self._transcribe_active()
+
+    def push_audio(self, pcm_f32: np.ndarray) -> CaptionUpdate:
+        """Feed 16 kHz mono float32 audio and return any caption update."""
+        should_flush, remainder = self.ingest_audio(pcm_f32)
+        if should_flush:
+            update = self.flush()
+            if remainder.size > 0:
+                self._ingest_frames(remainder)
+            return update
+
+        return self.transcribe_if_ready()
 
     def _transcribe_active(self) -> CaptionUpdate:
         buf = self._get_active_audio()
@@ -351,7 +405,7 @@ class CohereStreamingTranscriber:
         if not text and not finalized_append:
             return CaptionUpdate(latency_ms=latency_ms, audio_sec=audio_sec)
 
-        stable = commonprefix([previous, text])
+        stable = _stable_prefix(previous, text)
         interim = text[len(stable):]
         self._previous = (text, self._active_samples if text else 0)
 

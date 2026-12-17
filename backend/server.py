@@ -41,6 +41,80 @@ class CaptionServer:
         self._clients: set[ServerConnection] = set()
         self._seq = 0
         self._last_level_sent = 0.0
+        self._pending_pcm: list[np.ndarray] = []
+        self._audio_event = asyncio.Event()
+        self._infer_task: asyncio.Task[None] | None = None
+
+    def start_worker(self) -> None:
+        if self._infer_task is None or self._infer_task.done():
+            self._infer_task = asyncio.create_task(self._inference_loop())
+
+    async def stop_worker(self) -> None:
+        if self._infer_task is not None:
+            self._infer_task.cancel()
+            try:
+                await self._infer_task
+            except asyncio.CancelledError:
+                pass
+            self._infer_task = None
+
+    async def broadcast_json(self, payload: dict[str, Any]) -> None:
+        for ws in list(self._clients):
+            await self.send_json(ws, payload)
+
+    async def _emit_caption(self, update: Any) -> None:
+        if not update.changed:
+            return
+        self._seq += 1
+        await self.broadcast_json(
+            {
+                "type": "caption",
+                "seq": self._seq,
+                "finalized_append": update.finalized_append,
+                "stable": update.stable,
+                "interim": update.interim,
+                "latency_ms": round(update.latency_ms, 1),
+                "audio_sec": round(update.audio_sec, 2),
+            }
+        )
+
+    async def _inference_loop(self) -> None:
+        """Drain buffered audio in batches so slow inference never builds a frame backlog."""
+        while True:
+            await self._audio_event.wait()
+            self._audio_event.clear()
+
+            if not self._pending_pcm or self.transcriber.model is None:
+                self._pending_pcm.clear()
+                continue
+
+            chunks = self._pending_pcm
+            self._pending_pcm = []
+            batch = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+            try:
+                async with self._lock:
+                    if self.transcriber.model is None:
+                        continue
+                    update = await asyncio.to_thread(self.transcriber.push_audio, batch)
+                    rms = self.transcriber.last_rms
+                    in_speech = self.transcriber.is_in_speech
+            except Exception:
+                logger.exception("Audio inference failed")
+                continue
+
+            now = time.monotonic()
+            if now - self._last_level_sent >= 0.12:
+                self._last_level_sent = now
+                await self.broadcast_json(
+                    {
+                        "type": "level",
+                        "rms": round(rms, 5),
+                        "speech": in_speech,
+                    }
+                )
+
+            await self._emit_caption(update)
 
     async def broadcast_status(self, state: str, message: str = "") -> None:
         for ws in list(self._clients):
@@ -101,6 +175,7 @@ class CaptionServer:
             pass
         finally:
             self._clients.discard(ws)
+            self._pending_pcm.clear()
             async with self._lock:
                 self.transcriber.reset()
             logger.info("Client disconnected")
@@ -109,39 +184,12 @@ class CaptionServer:
         if len(raw) < 4 or self.transcriber.model is None:
             return
         usable = len(raw) - (len(raw) % 4)
-        pcm = np.frombuffer(raw[:usable], dtype="<f4")
-
-        async with self._lock:
-            update = await asyncio.to_thread(self.transcriber.push_audio, pcm)
-            rms = self.transcriber.last_rms
-            in_speech = self.transcriber.is_in_speech
-
-        now = time.monotonic()
-        if now - self._last_level_sent >= 0.12:
-            self._last_level_sent = now
-            await self.send_json(
-                ws,
-                {
-                    "type": "level",
-                    "rms": round(rms, 5),
-                    "speech": in_speech,
-                },
-            )
-
-        if update.changed:
-            self._seq += 1
-            await self.send_json(
-                ws,
-                {
-                    "type": "caption",
-                    "seq": self._seq,
-                    "finalized_append": update.finalized_append,
-                    "stable": update.stable,
-                    "interim": update.interim,
-                    "latency_ms": round(update.latency_ms, 1),
-                    "audio_sec": round(update.audio_sec, 2),
-                },
-            )
+        pcm = np.frombuffer(raw[:usable], dtype="<f4").copy()
+        self._pending_pcm.append(pcm)
+        # Cap buffered audio at ~5s to avoid unbounded growth if inference stalls
+        if len(self._pending_pcm) > 50:
+            self._pending_pcm = self._pending_pcm[-50:]
+        self._audio_event.set()
 
     async def _handle_control_message(self, ws: ServerConnection, text: str) -> None:
         try:
@@ -155,6 +203,7 @@ class CaptionServer:
             return
 
         if msg_type == "reset":
+            self._pending_pcm.clear()
             async with self._lock:
                 self.transcriber.reset()
             await self.send_json(
@@ -172,22 +221,14 @@ class CaptionServer:
             return
 
         if msg_type == "flush":
+            pending = self._pending_pcm
+            self._pending_pcm = []
             async with self._lock:
+                if pending and self.transcriber.model is not None:
+                    batch = pending[0] if len(pending) == 1 else np.concatenate(pending)
+                    await asyncio.to_thread(self.transcriber.ingest_audio, batch)
                 update = await asyncio.to_thread(self.transcriber.flush)
-            if update.changed:
-                self._seq += 1
-                await self.send_json(
-                    ws,
-                    {
-                        "type": "caption",
-                        "seq": self._seq,
-                        "finalized_append": update.finalized_append,
-                        "stable": update.stable,
-                        "interim": update.interim,
-                        "latency_ms": round(update.latency_ms, 1),
-                        "audio_sec": round(update.audio_sec, 2),
-                    },
-                )
+            await self._emit_caption(update)
             return
 
         if msg_type == "configure":
@@ -257,6 +298,7 @@ async def run_server(
     )
 
     try:
+        app.start_worker()
         async with serve(app.handle_client, host, port, max_size=2 * 1024 * 1024):
             logger.info("WebSocket listening on ws://%s:%d", host, port)
             print(
@@ -289,6 +331,7 @@ async def run_server(
 
             await stop_event.wait()
     finally:
+        await app.stop_worker()
         if watchdog_task is not None:
             watchdog_task.cancel()
 

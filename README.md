@@ -10,9 +10,8 @@ Google Chrome에서 재생되는 영상의 오디오를 macOS 네이티브 Core 
 ## 주요 기능
 
 - **가상 오디오 드라이버 / 크롬 확장프로그램 불필요**: Core Audio Process Tap으로 `Google Chrome` 및 `Google Chrome Helper` 오디오만 직접 캡처 (메뉴바에서 전체 시스템 오디오로 전환 가능)
-- **로컬 Apple Silicon MLX 모델 전환**:
-  - `Transcribe 2 Nano (450M · 초고속)` (기본값, 8-bit MLX)
-  - `Transcribe 2.0 (2B · 최고 정확도)` (메뉴바 또는 팝업 상단 배지 클릭으로 즉시 전환)
+- **로컬 Apple Silicon MLX 모델**:
+  - `Transcribe 2 Nano (450M · 8-bit MLX)` 단일 경량 모델 사용 (낮은 메모리 사용량 & 빠른 실시간 응답)
 - **로컬 실시간 번역 모드 (Hy-MT2 7B, MLX 4비트)**
   - 입력 언어를 `Auto` 또는 일본어 등으로 지정하고 번역 언어를 선택합니다. 기본 번역 언어는 한국어입니다.
   - 첫 설치 때 [번역 모델](https://huggingface.co/mlx-community/Hy-MT2-7B-4bit) 약 4GB를 캐시에 받습니다. 이후에는 Mac에서 오프라인으로 번역합니다.

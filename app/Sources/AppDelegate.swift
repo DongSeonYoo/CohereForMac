@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         savePanelFrame()
         audioCapture.stop()
         backendManager?.stop()
+        viewModel.shutdown()
     }
 
     private func setupMainMenu() {
@@ -229,19 +230,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sourceItem.submenu = sourceMenu
         menu.addItem(sourceItem)
 
-        // Model submenu
-        let modelItem = NSMenuItem(title: "모델 선택 (Cohere Transcribe 2)", action: nil, keyEquivalent: "")
-        let modelMenu = NSMenu()
-        for preset in ModelPreset.allCases {
-            let item = NSMenuItem(title: preset.label, action: #selector(menuSelectModel(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.rawValue
-            item.state = (viewModel.selectedModel == preset) ? .on : .off
-            modelMenu.addItem(item)
-        }
-        modelItem.submenu = modelMenu
-        menu.addItem(modelItem)
-
         // Language submenu
         let langItem = NSMenuItem(title: "음성 인식 언어 (기본: 자동 감지)", action: nil, keyEquivalent: "")
         let langMenu = NSMenu()
@@ -336,12 +324,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func wireCallbacks() {
         viewModel.onToggleCapture = { [weak self] in self?.toggleCapture() }
-        viewModel.onModelChanged = { [weak self] preset in self?.applyModel(preset) }
+        viewModel.onRetryCapture = { [weak self] in self?.startCapture() }
         viewModel.onLanguageChanged = { [weak self] code in self?.applyLanguage(code) }
         viewModel.onTranslationTargetChanged = { [weak self] target in
             self?.viewModel.setTranslationTarget(target)
             self?.rebuildMenu()
         }
+        viewModel.onShowOriginalChanged = { [weak self] in self?.rebuildMenu() }
         viewModel.onTranscriptModeChanged = { [weak self] mode in self?.applyTranscriptMode(mode) }
         viewModel.onCaptureModeChanged = { [weak self] mode in self?.applyCaptureMode(mode) }
         viewModel.onClearCaptions = { [weak self] in self?.clearCaptions() }
@@ -436,12 +425,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func applyModel(_ preset: ModelPreset) {
-        viewModel.selectedModel = preset
-        backendManager?.configure(model: preset)
-        rebuildMenu()
-    }
-
     private func applyLanguage(_ code: String) {
         viewModel.selectedLanguage = code
         backendManager?.configure(language: code)
@@ -497,12 +480,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let raw = sender.representedObject as? String,
               let mode = AudioCaptureMode(rawValue: raw) else { return }
         applyCaptureMode(mode)
-    }
-
-    @objc private func menuSelectModel(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let preset = ModelPreset(rawValue: raw) else { return }
-        applyModel(preset)
     }
 
     @objc private func menuSelectLanguage(_ sender: NSMenuItem) {

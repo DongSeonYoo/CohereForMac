@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from transcriber import SAMPLE_RATE, CohereStreamingTranscriber
+from transcriber import MODEL_PRESETS, SAMPLE_RATE, CohereStreamingTranscriber, _stable_prefix
 
 
 class CaptionTests(unittest.TestCase):
@@ -41,3 +41,33 @@ class CaptionTests(unittest.TestCase):
         update = self.feed(1, "", [])
         self.assertEqual(update.finalized_append, "雨が降る。")
         self.assertEqual(self.stream._active_samples, SAMPLE_RATE)
+
+    def test_word_boundary_stable_prefix_avoids_mid_word_split(self):
+        self.assertEqual(_stable_prefix("hello world", "help me"), "")
+        self.assertEqual(_stable_prefix("good morning", "good more"), "good ")
+        self.assertEqual(_stable_prefix("Wait, are", "Wait, are you sure?"), "Wait, are")
+
+    def test_flush_preserves_trailing_speech_in_same_chunk(self):
+        self.feed(1, "first sentence.", ["first", "sentence"])
+        silence = np.zeros(int(0.76 * SAMPLE_RATE), dtype=np.float32)
+        next_speech = np.full(int(0.24 * SAMPLE_RATE), 0.2, dtype=np.float32)
+        update = self.stream.push_audio(np.concatenate([silence, next_speech]))
+        self.assertEqual(update.finalized_append, "first sentence.")
+        self.assertTrue(self.stream.is_in_speech)
+        self.assertGreaterEqual(self.stream._active_samples, len(next_speech))
+
+    def test_adaptive_vad_detects_quiet_speech_after_quiet_background(self):
+        quiet_bg = np.full(2 * SAMPLE_RATE, 0.0005, dtype=np.float32)
+        self.stream.push_audio(quiet_bg)
+        self.assertFalse(self.stream.is_in_speech)
+        quiet_speech = np.full(int(0.5 * SAMPLE_RATE), 0.005, dtype=np.float32)
+        self.stream.model = SimpleNamespace(
+            generate=lambda *a, **kw: SimpleNamespace(text="whisper", segments=[])
+        )
+        self.stream.push_audio(quiet_speech)
+        self.assertTrue(self.stream.is_in_speech)
+
+    def test_nano_only_model_preset_fallback(self):
+        self.assertEqual(list(MODEL_PRESETS.keys()), ["nano"])
+        t = CohereStreamingTranscriber(model_key="full")
+        self.assertEqual(t.model_key, "nano")

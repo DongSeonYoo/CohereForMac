@@ -23,7 +23,6 @@ final class ChromeAudioCapture: @unchecked Sendable {
     private var tappedProcessIDs: Set<AudioObjectID> = []
 
     private var inputSampleRate: Double = 48_000.0
-    private var inputChannelCount: Int = 1
     private var converter: AVAudioConverter?
     private var converterInputFormat: AVAudioFormat?
     private var converterOutputFormat: AVAudioFormat?
@@ -274,9 +273,10 @@ final class ChromeAudioCapture: @unchecked Sendable {
         let tapStatus = AudioHardwareCreateProcessTap(tapDesc, &newTapID)
         guard tapStatus == noErr, newTapID != kAudioObjectUnknown else {
             let isPerm = (tapStatus == OSStatus(kAudioHardwareNotRunningError) || tapStatus == -50 || tapStatus == 2003329396 || tapStatus == 560947818)
-            let msg = "시스템 오디오 캡처 권한이 필요합니다 (CoreAudio status=\(tapStatus)). 시스템 설정 → 개인정보 보호 및 보안 → '화면 및 시스템 오디오 녹음'에서 Cohere를 허용해 주세요."
-            onError?(msg, true)
-            _ = isPerm
+            let msg = isPerm
+                ? "시스템 오디오 캡처 권한이 필요합니다 (CoreAudio status=\(tapStatus)). 시스템 설정 → 개인정보 보호 및 보안 → '화면 및 시스템 오디오 녹음'에서 Cohere를 허용해 주세요."
+                : "오디오 탭 생성에 실패했습니다 (CoreAudio status=\(tapStatus)). 잠시 후 다시 시도합니다."
+            onError?(msg, isPerm)
             return
         }
         tapID = newTapID
@@ -308,10 +308,8 @@ final class ChromeAudioCapture: @unchecked Sendable {
         if AudioObjectGetPropertyData(tapID, &fmtAddr, 0, nil, &descSize, &streamDesc) == noErr,
            streamDesc.mSampleRate > 0 {
             inputSampleRate = streamDesc.mSampleRate
-            inputChannelCount = max(1, Int(streamDesc.mChannelsPerFrame))
         } else {
             inputSampleRate = 48_000.0
-            inputChannelCount = 1
         }
         configureConverter(sampleRate: inputSampleRate)
 

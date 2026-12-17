@@ -34,7 +34,7 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 swiftc \
   -O \
-  -target arm64-apple-macosx26.0 \
+  -target arm64-apple-macosx15.0 \
   -framework AppKit \
   -framework SwiftUI \
   -framework Combine \

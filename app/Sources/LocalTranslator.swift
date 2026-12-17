@@ -7,19 +7,35 @@ private final class TranslationWorker: @unchecked Sendable {
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
+    private var readBuffer = Data()
     private var startupDeadline = Date.distantPast
+    private var isShuttingDown = false
+
+    deinit {
+        stop()
+    }
 
     private func start() throws {
+        if isShuttingDown { return }
         if process?.isRunning == true { return }
         let dir = BackendManager.resolveBackendDir()
         let child = Process()
         child.executableURL = dir.appendingPathComponent(".venv/bin/python")
-        child.arguments = [dir.appendingPathComponent("translate.py").path]
+        child.arguments = [
+            dir.appendingPathComponent("translate.py").path,
+            "--parent-pid", String(ProcessInfo.processInfo.processIdentifier),
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        child.environment = env
+
         let stdin = Pipe(), stdout = Pipe()
         child.standardInput = stdin
         child.standardOutput = stdout
         try child.run()
-        startupDeadline = Date().addingTimeInterval(15)
+        startupDeadline = Date().addingTimeInterval(45)
+        readBuffer.removeAll(keepingCapacity: false)
         input = stdin.fileHandleForWriting
         output = stdout.fileHandleForReading
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -30,10 +46,40 @@ private final class TranslationWorker: @unchecked Sendable {
         queue.async { try? self.start() }
     }
 
+    func stop() {
+        queue.sync {
+            self.isShuttingDown = true
+            self.terminateLocked()
+        }
+    }
+
+    private func terminateLocked() {
+        try? input?.close()
+        input = nil
+        output = nil
+        readBuffer.removeAll(keepingCapacity: false)
+        if let child = process, child.isRunning {
+            child.terminate()
+            let deadline = Date().addingTimeInterval(1.0)
+            while child.isRunning && Date() < deadline {
+                usleep(50_000)
+            }
+            if child.isRunning {
+                kill(child.processIdentifier, SIGKILL)
+            }
+        }
+        process = nil
+    }
+
     func translate(_ request: Data) async -> String? {
         await withCheckedContinuation { continuation in
             queue.async {
+                guard !self.isShuttingDown else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 for _ in 0..<2 {
+                    if self.isShuttingDown { break }
                     do {
                         try self.start()
                         if let text = try self.exchange(request) {
@@ -42,12 +88,7 @@ private final class TranslationWorker: @unchecked Sendable {
                         }
                     } catch {}
                     NSLog("Translation worker unavailable or timed out. Resetting worker.")
-                    if let child = self.process, child.isRunning {
-                        kill(child.processIdentifier, SIGKILL)
-                    }
-                    self.process = nil
-                    self.input = nil
-                    self.output = nil
+                    self.terminateLocked()
                 }
                 continuation.resume(returning: nil)
             }
@@ -58,16 +99,19 @@ private final class TranslationWorker: @unchecked Sendable {
         guard let input, let output else { return nil }
         try input.write(contentsOf: request)
         var descriptor = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
-        var response = Data()
-        while response.last != 10 {
-            let timeout = max(5, startupDeadline.timeIntervalSinceNow)
+        while true {
+            if let newlineIdx = readBuffer.firstIndex(of: 10) {
+                let line = readBuffer.subdata(in: readBuffer.startIndex..<newlineIdx)
+                readBuffer.removeSubrange(readBuffer.startIndex...newlineIdx)
+                return try JSONDecoder().decode(String.self, from: line)
+            }
+            let timeout = max(5.0, startupDeadline.timeIntervalSinceNow)
             guard poll(&descriptor, 1, Int32(timeout * 1000)) > 0 else { return nil }
             startupDeadline = .distantPast
             let chunk = output.availableData
             guard !chunk.isEmpty else { return nil }
-            response.append(chunk)
+            readBuffer.append(chunk)
         }
-        return try JSONDecoder().decode(String.self, from: response)
     }
 }
 
@@ -76,6 +120,7 @@ actor LocalTranslator {
     private var lastNonTargetLanguage: String?
 
     func prepare() { worker.prepare() }
+    nonisolated func stop() { worker.stop() }
     func detectLanguage(
         for text: String,
         hintLanguage: String,

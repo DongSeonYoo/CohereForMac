@@ -18,21 +18,18 @@ enum AudioCaptureMode: String, CaseIterable, Identifiable {
 
 enum ModelPreset: String, CaseIterable, Identifiable {
     case nano = "nano"
-    case full = "full"
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .nano: return "Transcribe 2 Nano (450M · 초고속)"
-        case .full: return "Transcribe 2.0 (2B · 최고 정확도)"
+        case .nano: return "Transcribe 2 Nano (450M)"
         }
     }
 
     var shortBadge: String {
         switch self {
         case .nano: return "Nano"
-        case .full: return "2.0"
         }
     }
 }
@@ -161,9 +158,10 @@ final class CaptionViewModel: ObservableObject {
 
     // Callbacks wired by AppDelegate
     var onToggleCapture: (() -> Void)?
-    var onModelChanged: ((ModelPreset) -> Void)?
+    var onRetryCapture: (() -> Void)?
     var onLanguageChanged: ((String) -> Void)?
     var onTranslationTargetChanged: ((String) -> Void)?
+    var onShowOriginalChanged: (() -> Void)?
     var onTranscriptModeChanged: ((TranscriptMode) -> Void)?
     var onCaptureModeChanged: ((AudioCaptureMode) -> Void)?
     var onClearCaptions: (() -> Void)?
@@ -302,6 +300,10 @@ final class CaptionViewModel: ObservableObject {
         Task { [translator] in
             await translator.resetContext()
         }
+    }
+
+    func shutdown() {
+        translator.stop()
     }
 
     var combinedLiveText: String { stableText + interimText }

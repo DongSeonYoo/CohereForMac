@@ -13,7 +13,9 @@ final class BackendManager: @unchecked Sendable {
     private var wsTask: URLSessionWebSocketTask?
     private let session: URLSession
     private var isShuttingDown = false
+    private var isProcessRunning = false
     private var isConnected = false
+    private var isModelReady = false
     private var desiredModel: ModelPreset = .nano
     private var desiredLanguage: String = "auto"
     private var desiredMode: TranscriptMode = .clean
@@ -91,7 +93,9 @@ final class BackendManager: @unchecked Sendable {
     func stop() {
         stateQueue.sync {
             self.isShuttingDown = true
+            self.isProcessRunning = false
             self.isConnected = false
+            self.isModelReady = false
             self.wsTask?.cancel(with: .goingAway, reason: nil)
             self.wsTask = nil
             if let proc = self.process, proc.isRunning {
@@ -110,7 +114,7 @@ final class BackendManager: @unchecked Sendable {
 
     func sendAudioChunk(_ data: Data) {
         stateQueue.async { [weak self] in
-            guard let self, self.isConnected, let ws = self.wsTask else { return }
+            guard let self, self.isConnected, self.isModelReady, let ws = self.wsTask else { return }
             ws.send(.data(data)) { _ in }
         }
     }
@@ -214,7 +218,11 @@ final class BackendManager: @unchecked Sendable {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             self.stateQueue.async {
+                self.isProcessRunning = false
                 self.isConnected = false
+                self.isModelReady = false
+                self.wsTask?.cancel()
+                self.wsTask = nil
                 if !self.isShuttingDown {
                     self.onStatus?(.error("로컬 ASR 서버가 종료되었습니다 (exit \(terminated.terminationStatus))"))
                 }
@@ -222,22 +230,23 @@ final class BackendManager: @unchecked Sendable {
         }
 
         do {
-            onStatus?(.loading("Cohere Transcribe 2 로딩 중..."))
+            onStatus?(.loading("Cohere Transcribe 2 Nano 로딩 중..."))
             try proc.run()
             self.process = proc
+            self.isProcessRunning = true
         } catch {
             onStatus?(.error("로컬 ASR 서버 실행 실패: \(error.localizedDescription)"))
         }
     }
 
     private func connectWebSocket() {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, isProcessRunning else { return }
         wsTask?.cancel()
+        isConnected = false
         guard let url = URL(string: "ws://127.0.0.1:\(port)") else { return }
         let task = session.webSocketTask(with: url)
         wsTask = task
         task.resume()
-        isConnected = true
         receiveNextMessage(on: task)
     }
 
@@ -252,8 +261,10 @@ final class BackendManager: @unchecked Sendable {
                 self.receiveNextMessage(on: task)
             case .failure:
                 self.stateQueue.async {
+                    guard self.wsTask === task else { return }
                     self.isConnected = false
-                    if !self.isShuttingDown {
+                    self.isModelReady = false
+                    if !self.isShuttingDown && self.isProcessRunning {
                         self.stateQueue.asyncAfter(deadline: .now() + 1.0) {
                             self.connectWebSocket()
                         }
@@ -271,9 +282,33 @@ final class BackendManager: @unchecked Sendable {
         }
 
         switch type {
+        case "hello":
+            let serverModel = json["model"] as? String
+            let serverLang = json["language"] as? String
+            let serverMode = json["transcript_mode"] as? String
+            let serverReady = json["ready"] as? Bool ?? false
+            stateQueue.async { [weak self] in
+                guard let self else { return }
+                self.isConnected = true
+                self.isModelReady = serverReady
+                if serverModel != self.desiredModel.rawValue
+                    || serverLang != self.desiredLanguage
+                    || serverMode != self.desiredMode.rawValue {
+                    self.sendJSONLocked([
+                        "type": "configure",
+                        "model": self.desiredModel.rawValue,
+                        "language": self.desiredLanguage,
+                        "transcript_mode": self.desiredMode.rawValue,
+                    ])
+                }
+            }
+
         case "status":
             let state = json["state"] as? String ?? ""
             let msg = json["message"] as? String ?? ""
+            stateQueue.async { [weak self] in
+                self?.isModelReady = (state == "ready")
+            }
             switch state {
             case "loading":
                 onStatus?(.loading(msg.isEmpty ? "모델 로딩 중..." : msg))

@@ -25,14 +25,6 @@ final class SubtitlePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown {
-            NSApp.activate(ignoringOtherApps: true)
-            makeKey()
-        }
-        super.sendEvent(event)
-    }
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
@@ -155,21 +147,14 @@ struct SubtitleOverlayView: View {
             .contentShape(Rectangle())
             .gesture(WindowDragGesture())
 
-            // Quick Model Switcher Pill
-            Button {
-                let next: ModelPreset = vm.selectedModel == .nano ? .full : .nano
-                vm.selectedModel = next
-                vm.onModelChanged?(next)
-            } label: {
-                Text(vm.selectedModel.shortBadge)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.92))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.white.opacity(0.15)))
-            }
-            .buttonStyle(.plain)
-            .help("클릭하여 Nano(450M) ↔ 2.0(2B) 모델 전환")
+            // Model Badge (Nano only)
+            Text(vm.selectedModel.shortBadge)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.white.opacity(0.75))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.white.opacity(0.10)))
+                .help("Cohere Transcribe 2 Nano (450M · 로컬 MLX)")
 
             // Input ASR Language Menu
             Menu {
@@ -215,6 +200,7 @@ struct SubtitleOverlayView: View {
                 Divider()
                 Button {
                     vm.showOriginalWithTranslation.toggle()
+                    vm.onShowOriginalChanged?()
                 } label: {
                     HStack {
                         Text("번역 시 원문 함께 보기")
@@ -342,7 +328,7 @@ struct SubtitleOverlayView: View {
 
                     Button("다시 시도") {
                         vm.permissionError = nil
-                        vm.onToggleCapture?()
+                        vm.onRetryCapture?()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -480,7 +466,7 @@ struct SubtitleOverlayView: View {
     private var placeholderText: String {
         switch vm.backendState {
         case .starting, .loading:
-            return "Cohere Transcribe 2 모델을 준비하고 있습니다..."
+            return "Cohere Transcribe 2 Nano 모델을 준비하고 있습니다..."
         case .error(let msg):
             return "오류: \(msg)"
         case .ready:
